@@ -53,11 +53,20 @@ function dismissModalIfPresent(device, screen) {
   return device.snapshot();
 }
 
-/** Parse the first "$1,234" style amount in a string as an integer dollar value. */
+/** Parse the first "$1,234.56" style amount in a string as a dollar value. */
 function parseUsd(text, label) {
-  const match = String(text ?? "").match(/\$\s*([\d,]+)(?:\.(\d{1,2}))?/);
+  const match = String(text ?? "").match(/\$\s*([\d,]+(?:\.\d{1,2})?)/);
   if (!match) throw new Error(`No dollar amount found in ${label}: ${JSON.stringify(text)}`);
   return Number(match[1].replace(/,/g, ""));
+}
+
+/** Parse "N nights" from the first text that contains it. */
+function parseNights(...texts) {
+  for (const text of texts) {
+    const match = String(text ?? "").match(/(\d+)\s*nights?\b/i);
+    if (match) return Number(match[1]);
+  }
+  throw new Error(`Could not find a night count in ${JSON.stringify(texts)}`);
 }
 
 export function bookStay(device) {
@@ -69,9 +78,10 @@ export function bookStay(device) {
   // Apply the Free cancellation filter (seq 2 -> 3).
   tapResolved(device, screen, byRes("chip_free_cancel"), '"Free cancellation" chip');
 
-  // Bug 3: refs shift after the filter tap. Deliberately reuse the pre-filter
-  // screen so tapResolved demonstrates recovery from StaleRefError via
-  // err.screen. (A fresh snapshot would also work.) Never touch "Clear filters".
+  // Bug 3: refs shift after the filter tap, so resolve the hotel against a
+  // fresh snapshot. tapResolved still recovers via err.screen if the tree
+  // changes again underneath us. Never touch "Clear filters".
+  screen = device.snapshot();
   tapResolved(device, screen, byResText("hotel_card_title", HOTEL), `"${HOTEL}" card`);
 
   // Bug 4: two "Book" buttons; pick the enabled one, not index 0.
@@ -92,11 +102,10 @@ export function bookStay(device) {
   const taxesEl = findOne(checkout, byRes("taxes_and_fees"), "taxes and fees");
   const roomSubtotalUsd = parseUsd(subtotalEl.text, "room subtotal");
   const taxesUsd = parseUsd(taxesEl.text, "taxes and fees");
-  const nightsMatch = subtotalEl.text.match(/(\d+)\s*nights?/i);
-  const nights = nightsMatch ? Number(nightsMatch[1]) : 3;
-  const totalUsd = roomSubtotalUsd + taxesUsd;
-  const hotel = checkout.elements.find(byRes("checkout_hotel"))?.text ?? HOTEL;
   const checkoutRoom = checkout.elements.find(byRes("checkout_room"))?.text;
+  const nights = parseNights(subtotalEl.text, checkoutRoom);
+  const totalUsd = Math.round((roomSubtotalUsd + taxesUsd) * 100) / 100;
+  const hotel = checkout.elements.find(byRes("checkout_hotel"))?.text ?? HOTEL;
   const room = roomTitleEl?.text ?? checkoutRoom?.split(",")[0].trim() ?? "";
 
   tapResolved(device, checkout, byRes("btn_confirm"), '"Confirm booking"');
@@ -106,13 +115,7 @@ export function bookStay(device) {
   const codeMatch = codeText.match(/#\s*([A-Z0-9-]+)/);
   if (!codeMatch) throw new Error(`Unparseable confirmation code: ${JSON.stringify(codeText)}`);
 
-  // Cross-check our computed total against what the app says it charged.
-  const grandEl = confirmed.elements.find(byRes("confirm_grand_total"));
-  if (grandEl && parseUsd(grandEl.text, "grand total") !== totalUsd) {
-    throw new Error(`Total mismatch: computed $${totalUsd}, app charged ${grandEl.text}`);
-  }
-
-  return {
+  const summary = {
     hotel,
     room,
     nights,
@@ -121,6 +124,18 @@ export function bookStay(device) {
     totalUsd,
     confirmationCode: codeMatch[1],
   };
+
+  // Cross-check against what the app says it charged. The booking has already
+  // gone through, so report a mismatch instead of throwing and losing the code.
+  const grandEl = confirmed.elements.find(byRes("confirm_grand_total"));
+  if (grandEl) {
+    const chargedUsd = parseUsd(grandEl.text, "grand total");
+    if (chargedUsd !== totalUsd) {
+      summary.totalMismatch = { computedUsd: totalUsd, chargedUsd };
+    }
+  }
+
+  return summary;
 }
 
 export default bookStay;
